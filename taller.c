@@ -27,6 +27,14 @@ int *zona;           // memoria compartida: id del coche terminado
 sem_t sem_diagnostico_hecho;   // lo libera Diagnóstico, lo espera Reparación
 sem_t sem_reparacion_hecha;    // lo libera Reparación, lo espera Control de Calidad
 
+volatile sig_atomic_t vehiculo_listo = 0;   // la pone a 1 la señal SIGUSR1
+
+// Se ejecuta cuando llega SIGUSR1. Solo marca la bandera; el trabajo
+// (leer la memoria y hacer printf) lo hace Recepción fuera del manejador.
+void manejador_sigusr1(int sig) {
+    vehiculo_listo = 1;
+}
+
 int tiempo_aleatorio(int min, int max) {
     return rand() % (max - min + 1) + min;
 }
@@ -102,6 +110,9 @@ void destruir_recursos() {
 int main(int argc, char* argv[]) {
 
     crear_recursos();
+
+    signal(SIGUSR1, manejador_sigusr1);   // los hijos lo heredan
+
     pid_recepcion = fork();
 
     if (pid_recepcion != 0) {
@@ -143,6 +154,9 @@ int main(int argc, char* argv[]) {
 
                 printf("[Proceso Taller] Vehículo %s terminado.\n", vehiculo);
 
+                *zona = atoi(vehiculo);          // escribe el nº del coche en la memoria compartida
+                kill(pid_recepcion, SIGUSR1);    // avisa a Recepción
+
        }
 
         }
@@ -153,7 +167,16 @@ int main(int argc, char* argv[]) {
 
         while (1) {
 
-            sleep(tiempo_aleatorio(5, 12));
+            // Espera al siguiente coche. Si llega la señal, sleep se corta:
+            // se atiende el aviso y se sigue durmiendo el tiempo que faltaba.
+            unsigned int restante = tiempo_aleatorio(5, 12);
+            while (restante > 0) {
+                restante = sleep(restante);
+                if (vehiculo_listo) {
+                    vehiculo_listo = 0;
+                    printf("[Proceso Recepción] Vehículo nº %d listo. Avisando al cliente.\n", *zona);
+                }
+            }
             printf("[Proceso Recepción] Recibido vehículo nº %d. Enviando al taller...\n", num_vehiculo);
 
             // Envía el número del coche al Taller por la cola.
