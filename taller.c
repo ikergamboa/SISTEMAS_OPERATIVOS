@@ -1,3 +1,23 @@
+/*
+ * Sistemas Operativos - Práctica grupal
+ * Modelo B: simulación de un taller mecánico
+ *
+ * Autores: Iker Gamboa, Iñigo Zubiaguirre, Iker Morrondo,
+ *          Josemaria Gonzalez y Juan Pablo Comella
+ *
+ * - Proceso Recepción: recibe coches y los manda al Taller por una
+ *   cola de mensajes (máx. 10). Recibe el aviso de coche terminado
+ *   (señal SIGUSR1) y lee su número de la memoria compartida.
+ * - Proceso Taller: por cada coche lanza 3 hilos (diagnóstico,
+ *   reparación y control de calidad). Dos semáforos hacen que
+ *   trabajen siempre en ese orden.
+ * - Proceso Padre: crea la cola y la memoria compartida, espera a
+ *   sus hijos y, tras Ctrl+C (SIGINT), lo borra todo.
+ *
+ * Compilar: gcc -Wall -o taller taller.c -pthread -lrt
+ * Ejecutar: ./taller   (Ctrl+C para terminar)
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -34,7 +54,11 @@ volatile sig_atomic_t vehiculo_listo = 0;   // la pone a 1 la señal SIGUSR1
 void manejador_sigusr1(int sig) {
     vehiculo_listo = 1;
 }
+volatile sig_atomic_t terminar = 0;   // la pone a 1 Ctrl+C (SIGINT)
 
+void manejador_sigint(int sig) {
+    terminar = 1;
+}
 int tiempo_aleatorio(int min, int max) {
     return rand() % (max - min + 1) + min;
 }
@@ -113,6 +137,16 @@ int main(int argc, char* argv[]) {
 
     signal(SIGUSR1, manejador_sigusr1);   // los hijos lo heredan
 
+    // Capturar Ctrl+C en los tres procesos (los hijos lo heredan).
+    // Sin SA_RESTART: si un proceso está bloqueado (wait, mq_receive, sleep...)
+    // la llamada se interrumpe y puede ver que tiene que terminar.
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = manejador_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+
     pid_recepcion = fork();
 
     if (pid_recepcion != 0) {
@@ -122,8 +156,14 @@ int main(int argc, char* argv[]) {
 
             printf("[Proceso Padre] Esperando a que terminen mis hijos...\n");
 
-            wait(NULL);   // espera al primer hijo
-            wait(NULL);   // espera al segundo hijo
+            // wait() se interrumpe con Ctrl+C, así que se repite
+            // hasta que hayan terminado los dos hijos
+            int hijos = 2;
+            while (hijos > 0) {
+                if (wait(NULL) > 0) hijos--;
+                else if (errno != EINTR) break;
+            }            
+
             destruir_recursos();
 
             printf("[Proceso Padre] Ejecución finalizada.\n");
@@ -136,9 +176,9 @@ int main(int argc, char* argv[]) {
             sem_init(&sem_reparacion_hecha, 0, 0);
 
             char vehiculo[TAM_MENSAJE];
-            while (1) {
+            while (!terminar) {
                 // Espera dormido (sin gastar CPU) a que llegue un coche por la cola
-                mq_receive(cola, vehiculo, TAM_MENSAJE, NULL);
+                if (mq_receive(cola, vehiculo, TAM_MENSAJE, NULL) == -1) continue;  // interrumpido por Ctrl+C
                 printf("[Proceso Taller] Recibido vehículo %s. Empezando a trabajar...\n", vehiculo);
 
                 // Lanza los tres hilos a la vez, pasándoles el número del coche
@@ -152,6 +192,8 @@ int main(int argc, char* argv[]) {
                 pthread_join(h_rep,  NULL);
                 pthread_join(h_cal,  NULL);
 
+                if (terminar) break;   // Ctrl+C mientras trabajaba: no se avisa
+
                 printf("[Proceso Taller] Vehículo %s terminado.\n", vehiculo);
 
                 *zona = atoi(vehiculo);          // escribe el nº del coche en la memoria compartida
@@ -159,24 +201,32 @@ int main(int argc, char* argv[]) {
 
        }
 
+         printf("[Proceso Taller] Ctrl+C recibido. Cerrando el taller...\n");
+         sem_destroy(&sem_diagnostico_hecho);
+         sem_destroy(&sem_reparacion_hecha);
+         mq_close(cola);
+         munmap(zona, sizeof(int));
+
         }
     } else {
         /* Proceso Recepción */
         printf("[Proceso Recepción] Comienzo mi ejecución...\n");
         int num_vehiculo = 0;
 
-        while (1) {
+        while (!terminar) {
 
             // Espera al siguiente coche. Si llega la señal, sleep se corta:
             // se atiende el aviso y se sigue durmiendo el tiempo que faltaba.
             unsigned int restante = tiempo_aleatorio(5, 12);
-            while (restante > 0) {
+            while (restante > 0 && !terminar) {
                 restante = sleep(restante);
                 if (vehiculo_listo) {
                     vehiculo_listo = 0;
                     printf("[Proceso Recepción] Vehículo nº %d listo. Avisando al cliente.\n", *zona);
                 }
             }
+            if (terminar) break;
+
             printf("[Proceso Recepción] Recibido vehículo nº %d. Enviando al taller...\n", num_vehiculo);
 
             // Envía el número del coche al Taller por la cola.
@@ -186,8 +236,12 @@ int main(int argc, char* argv[]) {
             mq_send(cola, mensaje, strlen(mensaje) + 1, 0);
 
             num_vehiculo++;
+         }
+            printf("[Proceso Recepción] Ctrl+C recibido. Cerrando recepción...\n");
+            mq_close(cola);
+            munmap(zona, sizeof(int));
 
-        }
+        
     }
 
     exit(0);
