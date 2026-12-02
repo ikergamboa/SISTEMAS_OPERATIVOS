@@ -10,8 +10,19 @@
 #include <string.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <time.h>
 
 pid_t pid_recepcion, pid_taller;
+
+#define NOMBRE_COLA  "/taller_cola"
+#define NOMBRE_SHM   "/taller_shm"
+#define MAX_MENSAJES 10
+#define TAM_MENSAJE  32
+
+mqd_t cola;          // cola de mensajes Recepción -> Taller
+int *zona;           // memoria compartida: id del coche terminado
 
 int tiempo_aleatorio(int min, int max) {
     return rand() % (max - min + 1) + min;
@@ -24,7 +35,7 @@ void* diagnostico(void* arg) {
     sleep(tiempo_aleatorio(2, 4));
     printf("[Hilo Diagnóstico] Vehículo %s diagnosticado. Enviando a reparación...\n", (char *)arg);
 
-
+    return NULL;
 }
 
 void* reparacion(void* arg) {
@@ -34,7 +45,7 @@ void* reparacion(void* arg) {
     sleep(tiempo_aleatorio(4, 9));
     printf("[Hilo Reparación] Vehículo %s reparado. Enviando a control de calidad...\n", (char *)arg);
 
-
+    return NULL;
 }
 
 void* control_calidad(void* arg) {
@@ -44,10 +55,42 @@ void* control_calidad(void* arg) {
     sleep(tiempo_aleatorio(1, 3));
     printf("[Hilo Control de Calidad] Vehículo %s revisado. Notificando a recepción...\n", (char *)arg);
 
+    return NULL;
+}
+
+/* Crea la cola y la memoria compartida ANTES de los fork(),
+   para que los dos hijos las hereden. */
+void crear_recursos() {
+    mq_unlink(NOMBRE_COLA);   // por si quedó algo de una ejecución anterior
+    shm_unlink(NOMBRE_SHM);
+
+    struct mq_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.mq_maxmsg  = MAX_MENSAJES;   // 10 huecos
+    attr.mq_msgsize = TAM_MENSAJE;
+    cola = mq_open(NOMBRE_COLA, O_CREAT | O_RDWR, 0600, &attr);
+    if (cola == (mqd_t)-1) { perror("mq_open"); exit(1); }
+
+    int fd = shm_open(NOMBRE_SHM, O_CREAT | O_RDWR, 0600);
+    if (fd == -1) { perror("shm_open"); exit(1); }
+    ftruncate(fd, sizeof(int));
+    zona = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (zona == MAP_FAILED) { perror("mmap"); exit(1); }
+    close(fd);
+}
+
+/* Borra la cola y la memoria compartida (lo hace el padre al final). */
+void destruir_recursos() {
+    munmap(zona, sizeof(int));
+    shm_unlink(NOMBRE_SHM);
+    mq_close(cola);
+    mq_unlink(NOMBRE_COLA);
+    printf("[Proceso Padre] Recursos liberados.\n");
 }
 
 int main(int argc, char* argv[]) {
 
+    crear_recursos();
     pid_recepcion = fork();
 
     if (pid_recepcion != 0) {
@@ -57,6 +100,9 @@ int main(int argc, char* argv[]) {
 
             printf("[Proceso Padre] Esperando a que terminen mis hijos...\n");
 
+            wait(NULL);   // espera al primer hijo
+            wait(NULL);   // espera al segundo hijo
+            destruir_recursos();
 
             printf("[Proceso Padre] Ejecución finalizada.\n");
         } else {
