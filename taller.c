@@ -24,6 +24,9 @@ pid_t pid_recepcion, pid_taller;
 mqd_t cola;          // cola de mensajes Recepción -> Taller
 int *zona;           // memoria compartida: id del coche terminado
 
+sem_t sem_diagnostico_hecho;   // lo libera Diagnóstico, lo espera Reparación
+sem_t sem_reparacion_hecha;    // lo libera Reparación, lo espera Control de Calidad
+
 int tiempo_aleatorio(int min, int max) {
     return rand() % (max - min + 1) + min;
 }
@@ -35,21 +38,29 @@ void* diagnostico(void* arg) {
     sleep(tiempo_aleatorio(2, 4));
     printf("[Hilo Diagnóstico] Vehículo %s diagnosticado. Enviando a reparación...\n", (char *)arg);
 
+    sem_post(&sem_diagnostico_hecho);   // aviso: diagnóstico terminado
+
     return NULL;
 }
 
 void* reparacion(void* arg) {
     printf("[Hilo Reparación] Comienzo mi ejecución...\n");
 
+    sem_wait(&sem_diagnostico_hecho);   // espera a que acabe el diagnóstico
+
     printf("[Hilo Reparación] Reparando vehículo %s...\n", (char *)arg);
     sleep(tiempo_aleatorio(4, 9));
     printf("[Hilo Reparación] Vehículo %s reparado. Enviando a control de calidad...\n", (char *)arg);
+
+    sem_post(&sem_reparacion_hecha);    // aviso: reparación terminada
 
     return NULL;
 }
 
 void* control_calidad(void* arg) {
     printf("[Hilo Control de Calidad] Comienzo mi ejecución...\n");
+
+    sem_wait(&sem_reparacion_hecha);    // espera a que acabe la reparación
 
     printf("[Hilo Control de Calidad] Revisando vehículo %s...\n", (char *)arg);
     sleep(tiempo_aleatorio(1, 3));
@@ -109,12 +120,30 @@ int main(int argc, char* argv[]) {
             /* Proceso Taller */
             printf("[Proceso Taller] Comienzo mi ejecución...\n");
 
+            // Semáforos a 0: Reparación y Control de Calidad empiezan bloqueados
+            sem_init(&sem_diagnostico_hecho, 0, 0);
+            sem_init(&sem_reparacion_hecha, 0, 0);
+
             char vehiculo[TAM_MENSAJE];
             while (1) {
                 // Espera dormido (sin gastar CPU) a que llegue un coche por la cola
                 mq_receive(cola, vehiculo, TAM_MENSAJE, NULL);
                 printf("[Proceso Taller] Recibido vehículo %s. Empezando a trabajar...\n", vehiculo);
-            }
+
+                // Lanza los tres hilos a la vez, pasándoles el número del coche
+                pthread_t h_diag, h_rep, h_cal;
+                pthread_create(&h_diag, NULL, diagnostico, vehiculo);
+                pthread_create(&h_rep,  NULL, reparacion, vehiculo);
+                pthread_create(&h_cal,  NULL, control_calidad, vehiculo);
+
+                // Espera a que terminen los tres antes de coger el siguiente coche
+                pthread_join(h_diag, NULL);
+                pthread_join(h_rep,  NULL);
+                pthread_join(h_cal,  NULL);
+
+                printf("[Proceso Taller] Vehículo %s terminado.\n", vehiculo);
+
+       }
 
         }
     } else {
