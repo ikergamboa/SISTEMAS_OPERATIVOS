@@ -109,9 +109,13 @@ int main(int argc, char* argv[]) {
             /* Proceso Taller */
             printf("[Proceso Taller] Comienzo mi ejecución...\n");
 
-            while(1) {
-
+            char vehiculo[TAM_MENSAJE];
+            while (1) {
+                // Espera dormido (sin gastar CPU) a que llegue un coche por la cola
+                mq_receive(cola, vehiculo, TAM_MENSAJE, NULL);
+                printf("[Proceso Taller] Recibido vehículo %s. Empezando a trabajar...\n", vehiculo);
             }
+
         }
     } else {
         /* Proceso Recepción */
@@ -123,6 +127,11 @@ int main(int argc, char* argv[]) {
             sleep(tiempo_aleatorio(5, 12));
             printf("[Proceso Recepción] Recibido vehículo nº %d. Enviando al taller...\n", num_vehiculo);
 
+            // Envía el número del coche al Taller por la cola.
+            // Si la cola está llena (10 coches), mq_send se bloquea: el cliente espera.
+            char mensaje[TAM_MENSAJE];
+            snprintf(mensaje, sizeof(mensaje), "%d", num_vehiculo);
+            mq_send(cola, mensaje, strlen(mensaje) + 1, 0);
 
             num_vehiculo++;
 
